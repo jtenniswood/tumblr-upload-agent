@@ -17,6 +17,7 @@ class ImageAnalysisAgent(BaseAgent):
     config: ImageAnalysisConfig = Field(...)
     gemini_client: Optional[Any] = None
     _api_key_invalid: bool = False
+    _analysis_error: Optional[str] = "Gemini has not passed validation"
     
     class Config:
         arbitrary_types_allowed = True
@@ -47,9 +48,8 @@ class ImageAnalysisAgent(BaseAgent):
     
     async def _start_work(self):
         """Start the image analysis agent"""
-        # Test the API key if model is configured
-        if self.gemini_client and not self._api_key_invalid:
-            await self._test_api_key()
+        if self.config.enable_analysis and self._analysis_error and not await self.test_analysis():
+            raise RuntimeError(self._analysis_error)
         
         self.logger.info("image_analysis_agent_started")
     
@@ -119,7 +119,25 @@ class ImageAnalysisAgent(BaseAgent):
     
     async def analyze_image(self, file_path: Path) -> ImageAnalysis:
         """Analyze an image and return description"""
-        return await self.execute_task("analyze_image", self._analyze_image_impl, file_path)
+        try:
+            analysis = await asyncio.wait_for(
+                self.execute_task("analyze_image", self._analyze_image_impl, file_path),
+                timeout=30.0,
+            )
+        except asyncio.TimeoutError:
+            analysis = ImageAnalysis(file_path=file_path, error="Gemini image analysis timed out")
+
+        self._analysis_error = None
+        if not analysis.description:
+            self._analysis_error = analysis.error or "Gemini returned an empty description"
+        return analysis
+
+    def get_health_status(self):
+        status = super().get_health_status()
+        if self.config.enable_analysis and self._analysis_error:
+            status.status = "unhealthy"
+            status.last_error = self._analysis_error
+        return status
     
     async def _analyze_image_impl(self, file_path: Path) -> ImageAnalysis:
         """Implementation of image analysis"""
@@ -266,10 +284,15 @@ class ImageAnalysisAgent(BaseAgent):
     async def test_analysis(self) -> bool:
         """Test if image analysis is working"""
         if not self.is_analysis_enabled():
+            self._analysis_error = "Gemini client unavailable or API key invalid"
             return False
-        
-        return await self._test_api_key()
-    
+
+        self._analysis_error = "Gemini API validation failed"
+        if await self._test_api_key():
+            self._analysis_error = None
+            return True
+        return False
+
     def get_api_key_status(self) -> dict:
         """Get the current API key status"""
         return {

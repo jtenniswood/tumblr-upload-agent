@@ -7,8 +7,6 @@ A multi-agent system for automatically uploading images to Tumblr with AI-powere
 import asyncio
 import signal
 import sys
-import os
-from pathlib import Path
 
 from .models.config import SystemConfig
 from .agents.orchestrator import UploadOrchestratorAgent
@@ -41,22 +39,15 @@ class TumblrUploadSystem:
             print("🔍 Validating system configuration...")
             validation_results = await self.orchestrator.validate_system()
             
-            # Check critical validations (image_analysis is optional)
             critical_validations = ['tumblr_connection', 'directories_accessible', 'metrics_working']
+            if config.image_analysis.enable_analysis:
+                critical_validations.append('image_analysis')
             failed_critical = [k for k in critical_validations if not validation_results.get(k, False)]
             
             if failed_critical:
                 print(f"❌ Critical system validation failed: {failed_critical}")
                 print("Please check your configuration and try again.")
                 return False
-            
-            # Report optional validations
-            optional_validations = ['image_analysis']
-            failed_optional = [k for k in optional_validations if not validation_results.get(k, False)]
-            
-            if failed_optional:
-                print(f"⚠️  Optional features disabled: {failed_optional}")
-                print("   (System will continue without these features)")
             
             print("✅ System validation passed")
             
@@ -138,15 +129,11 @@ async def main():
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
     
-    # Start system
-    if await system.start():
-        try:
-            await system.run_forever()
-        except Exception as e:
-            print(f"❌ System error: {e}")
-            await system.stop()
-    
+    if not await system.start():
+        return 1
+    await system.run_forever()
     print("👋 Goodbye!")
+    return 0
 
 
 if __name__ == "__main__":
@@ -157,9 +144,9 @@ if __name__ == "__main__":
     
     # Run the system
     try:
-        asyncio.run(main())
+        sys.exit(asyncio.run(main()))
     except KeyboardInterrupt:
         print("\n👋 Goodbye!")
     except Exception as e:
         print(f"❌ Fatal error: {e}")
-        sys.exit(1) 
+        sys.exit(1)
