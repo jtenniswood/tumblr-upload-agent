@@ -90,8 +90,14 @@ class ImageConversionAgent(BaseAgent):
             
             try:
                 # Run conversion in thread pool to avoid blocking
-                loop = asyncio.get_event_loop()
-                await loop.run_in_executor(None, self._convert_image_sync, file_path, output_path)
+                loop = asyncio.get_running_loop()
+                conversion = loop.run_in_executor(None, self._convert_image_sync, file_path, output_path)
+                try:
+                    await asyncio.shield(conversion)
+                except asyncio.CancelledError:
+                    # Keep the temporary output directory alive until Pillow stops writing.
+                    await asyncio.gather(conversion, return_exceptions=True)
+                    raise
                 
                 conversion_time = time.time() - start_time
                 
@@ -160,4 +166,4 @@ class ImageConversionAgent(BaseAgent):
         """Get all supported formats (native + convertible)"""
         if self.config.enable_conversion:
             return self.SUPPORTED_FORMATS | self.CONVERT_TO_JPG
-        return self.SUPPORTED_FORMATS 
+        return self.SUPPORTED_FORMATS

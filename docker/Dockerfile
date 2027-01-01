@@ -1,5 +1,5 @@
 # Multi-stage build for Tumblr Upload Agent System
-FROM python:3.15-alpine as builder
+FROM python:3.15-alpine AS builder
 
 # Add container labels for GitHub Container Registry
 LABEL org.opencontainers.image.source="https://github.com/jtenniswood/tumblr-upload-agent"
@@ -36,14 +36,14 @@ COPY requirements.txt .
 # their version from package metadata at import time and break without it.
 RUN pip install --upgrade pip setuptools wheel && \
     pip install -r requirements.txt && \
-    find /opt/venv -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true && \
+    find /opt/venv -type d -name __pycache__ -prune -exec rm -rf {} + && \
     find /opt/venv -type f -name "*.pyc" -delete
 
 # Clean up build dependencies
 RUN apk del .build-deps
 
 # Production stage
-FROM python:3.15-alpine as production
+FROM python:3.15-alpine AS production
 
 # Set environment variables (rarely changes)
 ENV PYTHONDONTWRITEBYTECODE=1 \
@@ -97,7 +97,7 @@ if [ "\$PUID" = "0" ]; then
     
     # Ensure data directories exist and have proper permissions
     mkdir -p /app/data/upload /app/data/failed
-    chmod -R 755 /app/data/
+    chmod -R 755 /app/data/upload
     
     # Run directly as root
     exec "\$@"
@@ -120,8 +120,13 @@ else
     mkdir -p /app/data/upload /app/data/failed
     
     # Fix ownership and permissions
-    chown -R "\$PUID:\$PGID" /app/data/ 2>/dev/null || echo "Warning: Could not change ownership"
-    chmod -R 755 /app/data/ 2>/dev/null || echo "Warning: Could not change permissions"
+    chown -R "\$PUID:\$PGID" /app/data/upload 2>/dev/null || echo "Warning: Could not change upload ownership"
+    chmod -R 755 /app/data/upload 2>/dev/null || echo "Warning: Could not change upload permissions"
+    # Leave staged files untouched. Retention records include their metadata change time.
+    find /app/data/failed -type d '(' ! -user "\$PUID" -o ! -group "\$PGID" ')' -exec chown "\$PUID:\$PGID" {} + \
+        2>/dev/null || echo "Warning: Could not change failed-directory ownership"
+    find /app/data/failed -type d ! -perm -700 -exec chmod u+rwx {} + \
+        2>/dev/null || echo "Warning: Could not change failed-directory permissions"
     
     echo "Data directory permissions after:"
     ls -la /app/data/
@@ -131,7 +136,7 @@ else
 fi
 EOF
 
-RUN chmod +x /entrypoint.sh
+RUN chmod +x /entrypoint.sh && bash -n /entrypoint.sh
 
 # Check that the application process is running. Gemini health is logged by the app.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \

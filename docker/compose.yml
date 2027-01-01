@@ -3,6 +3,7 @@ services:
     image: ghcr.io/jtenniswood/tumblr-upload-agent:latest
     container_name: tumblr-upload-agent
     restart: unless-stopped
+    stop_grace_period: 45s
     environment:
       - PUID=0
       - PGID=0
@@ -33,6 +34,7 @@ services:
       - BURST_LIMIT=${BURST_LIMIT}
       # Monitoring
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ENABLE_TRACING
       - HUMAN_READABLE_LOGS=${HUMAN_READABLE_LOGS:-true}
       - HEALTH_CHECK_INTERVAL=${HEALTH_CHECK_INTERVAL:-30.0}
       # Orchestrator

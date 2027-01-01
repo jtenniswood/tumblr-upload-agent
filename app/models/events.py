@@ -3,6 +3,10 @@ from datetime import datetime
 from pathlib import Path
 from typing import Any, Optional, Dict, List
 from enum import Enum
+from os import stat_result
+from time import monotonic
+
+FileVersion = tuple[int, int, int, int]
 
 
 class EventType(str, Enum):
@@ -23,8 +27,14 @@ class FileEvent(BaseModel):
     file_path: Path
     category: str
     file_size: int
+    file_version: Optional[FileVersion] = None
+    observed_at: float = Field(default_factory=monotonic)
     timestamp: datetime = Field(default_factory=datetime.now)
     trace_id: Optional[str] = None
+
+    @staticmethod
+    def version_of(info: stat_result) -> FileVersion:
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
 
 
 class UploadRequest(BaseModel):
@@ -94,4 +104,4 @@ class TaskEvent(BaseModel):
     error: Optional[str] = None
     metadata: Dict[str, Any] = Field(default_factory=dict)
     timestamp: datetime = Field(default_factory=datetime.now)
-    trace_id: Optional[str] = None 
+    trace_id: Optional[str] = None

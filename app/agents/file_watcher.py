@@ -1,223 +1,147 @@
 import asyncio
 import os
-import threading
+import stat
 from pathlib import Path
-from typing import Dict, List, AsyncGenerator, Optional, Any
+from typing import AsyncGenerator, Optional
+
+from pydantic import Field, PrivateAttr
+from watchdog.events import FileSystemEventHandler
 from watchdog.observers.polling import PollingObserver
-from watchdog.events import FileSystemEventHandler, FileCreatedEvent
-from pydantic import Field
 
 from app.agents.base import BaseAgent
 from app.models.config import FileWatcherConfig
-from app.models.events import FileEvent, EventType
-from app.monitoring.tracing import trace_operation
+from app.models.events import FileEvent, FileVersion
 
 
 class FileEventHandler(FileSystemEventHandler):
-    """Watchdog event handler that queues file events"""
-    
+    """Forward discovered file versions to the asyncio event loop."""
+
     def __init__(self, agent: 'FileWatcherAgent', category: str):
         super().__init__()
         self.agent = agent
         self.category = category
-    
+
     def on_created(self, event):
-        """Handle file creation events"""
-        if event.is_directory:
+        if not event.is_directory:
+            self._submit(Path(event.src_path))
+
+    def on_moved(self, event):
+        if not event.is_directory:
+            self._submit(Path(event.dest_path))
+
+    def _submit(self, path: Path):
+        event = self.agent._read_file_event(path, self.category)
+        loop = self.agent.event_loop
+        if event is None or loop is None:
             return
-        
-        file_path = Path(event.src_path)
-        
-        # Check if file extension is allowed
-        if file_path.suffix.lower() not in self.agent.config.file_extensions:
-            return
-        
-        # Create file event
-        file_event = FileEvent(
-            file_path=file_path,
-            category=self.category,
-            file_size=file_path.stat().st_size if file_path.exists() else 0
-        )
-        
-        # Queue the event using thread-safe approach
-        if self.agent.event_loop and self.agent.file_event_queue:
-            try:
-                # Use call_soon_threadsafe to schedule the coroutine
-                future = asyncio.run_coroutine_threadsafe(
-                    self.agent._queue_file_event(file_event),
-                    self.agent.event_loop
-                )
-                # Don't wait for the result to avoid blocking the watchdog thread
-            except Exception as e:
-                # Log error but don't crash the watchdog thread
-                print(f"Error queuing file event: {e}")
+        try:
+            loop.call_soon_threadsafe(self.agent._queue_file_event, event)
+        except RuntimeError:
+            # A watchdog callback can race event loop shutdown.
+            if not loop.is_closed():
+                raise
 
 
 class FileWatcherAgent(BaseAgent):
-    """Agent responsible for monitoring directories and detecting new files"""
-    
+    """Monitor upload folders and deduplicate discovery of the same file version."""
+
     agent_type: str = "file_watcher"
-    config: FileWatcherConfig = Field(...)
-    observers: List[PollingObserver] = Field(default_factory=list)
-    file_event_queue: Optional[asyncio.Queue] = None
+    config: FileWatcherConfig
+    file_event_queue: asyncio.Queue = Field(default_factory=asyncio.Queue)
     event_loop: Optional[asyncio.AbstractEventLoop] = None
-    
-    class Config:
-        arbitrary_types_allowed = True
-    
-    def __init__(self, **data):
-        super().__init__(**data)
-        self.file_event_queue = asyncio.Queue()
-        self.observers = []
-        self.event_loop = None
-    
+    _observer: Optional[PollingObserver] = PrivateAttr(default=None)
+    _pending: set[tuple[Path, Optional[FileVersion]]] = PrivateAttr(default_factory=set)
+
     async def _start_work(self):
-        """Start watching directories"""
-        # Store the current event loop for thread-safe communication
         self.event_loop = asyncio.get_running_loop()
-        
-        await self._setup_directories()
-        await self._start_observers()
-        
-        # Note: We don't start _process_events() here anymore since the orchestrator
-        # will consume events directly via get_file_events()
-        self.logger.info("file_watcher_started", note="orchestrator_will_consume_events")
-    
-    async def _stop_work(self):
-        """Stop watching directories"""
-        await self._stop_observers()
-    
-    async def _setup_directories(self):
-        """Create directories if they don't exist"""
-        try:
-            # Get current categories (auto-discovered or configured)
-            categories = self.config.get_categories()
-            
-            # Create base upload directory
-            self.config.base_upload_folder.mkdir(parents=True, exist_ok=True)
-            
-            # Create category subdirectories
-            for category in categories:
-                category_path = self.config.base_upload_folder / category
-                category_path.mkdir(parents=True, exist_ok=True)
-                
-                self.logger.info("directory_created",
-                               category=category,
-                               path=str(category_path))
-                               
-        except Exception as e:
-            await self.handle_error(e, {"context": "setup_directories"})
-            raise
-    
-    async def _start_observers(self):
-        """Start file system observers for each category"""
-        try:
-            # Get current categories (auto-discovered or configured)
-            categories = self.config.get_categories()
-            
-            for category in categories:
-                category_path = self.config.base_upload_folder / category
-                
-                if not category_path.exists():
-                    self.logger.warning("category_path_missing",
-                                      category=category,
-                                      path=str(category_path))
-                    continue
-                
-                # Create event handler
-                event_handler = FileEventHandler(self, category)
-                
-                # Create observer
-                observer = PollingObserver()
-                observer.schedule(event_handler, str(category_path), recursive=False)
-                observer.start()
-                
-                self.observers.append(observer)
-                
-                self.logger.info("observer_started",
-                               category=category,
-                               path=str(category_path))
-                               
-        except Exception as e:
-            await self.handle_error(e, {"context": "start_observers"})
-            raise
-    
-    async def _stop_observers(self):
-        """Stop all file system observers"""
-        for observer in self.observers:
-            try:
-                observer.stop()
-                observer.join(timeout=5.0)
-            except Exception as e:
-                self.logger.error("observer_stop_error", error=str(e))
-        
-        self.observers.clear()
-        self.logger.info("observers_stopped")
-    
-    async def _queue_file_event(self, file_event: FileEvent):
-        """Queue a file event for processing"""
-        try:
-            if self.file_event_queue:
-                await self.file_event_queue.put(file_event)
-            
-            self.logger.log_file_event("file_detected",
-                                     str(file_event.file_path),
-                                     file_event.category,
-                                     file_size=file_event.file_size)
-            
-            if self.metrics:
-                self.metrics.record_file_detected(file_event.category)
-                
-        except Exception as e:
-            await self.handle_error(e, {"context": "queue_file_event"})
-    
-    async def get_file_events(self) -> AsyncGenerator[FileEvent, None]:
-        """Get file events as they are detected"""
-        while self.is_running:
-            try:
-                if not self.file_event_queue:
-                    await asyncio.sleep(1.0)
-                    continue
-                    
-                file_event = await asyncio.wait_for(
-                    self.file_event_queue.get(),
-                    timeout=1.0
-                )
-                yield file_event
-            except asyncio.TimeoutError:
-                continue
-            except Exception as e:
-                await self.handle_error(e, {"context": "get_file_events"})
-                await asyncio.sleep(1.0)
-    
-    def get_queue_size(self) -> int:
-        """Get current queue size"""
-        if self.file_event_queue:
-            return self.file_event_queue.qsize()
-        return 0
-    
-    async def scan_existing_files(self):
-        """Scan for existing files in watched directories"""
-        self.logger.info("scanning_existing_files")
-        
-        # Get current categories (auto-discovered or configured)
-        categories = self.config.get_categories()
-        
+        self.file_event_queue = asyncio.Queue()
+        self._pending.clear()
+        await asyncio.to_thread(self._start_observer)
+        self.logger.info("file_watcher_started")
+
+    def _start_observer(self):
+        observer = PollingObserver(timeout=self.config.polling_interval)
+        categories = self.config.ensure_category_directories()
         for category in categories:
-            category_path = self.config.base_upload_folder / category
-            
-            if not category_path.exists():
-                continue
-            
+            path = self.config.base_upload_folder / category
+            observer.schedule(FileEventHandler(self, category), str(path), recursive=False)
+        observer.start()
+        self._observer = observer
+        self.logger.info("observers_started", category_count=len(categories))
+
+    async def _stop_work(self):
+        self.event_loop = None
+        self.file_event_queue.put_nowait(None)
+        if self._observer is not None:
+            await asyncio.to_thread(self._stop_observer)
+        self.logger.info("observers_stopped")
+
+    def _stop_observer(self):
+        self._observer.stop()
+        self._observer.join(timeout=5.0)
+        self._observer = None
+
+    def _read_file_event(self, path: Path, category: str) -> Optional[FileEvent]:
+        if path.suffix.lower() not in self.config.file_extensions:
+            return None
+        try:
+            info = path.stat()
+        except FileNotFoundError:
+            return None
+        except OSError as error:
+            self.logger.warning("file_stat_error", file_path=str(path), error=str(error))
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return FileEvent(file_path=path, category=category, file_size=info.st_size,
+                         file_version=FileEvent.version_of(info))
+
+    def _queue_file_event(self, file_event: FileEvent):
+        key = (file_event.file_path, file_event.file_version)
+        if not self.is_running or key in self._pending:
+            return
+        self._pending.add(key)
+        self.file_event_queue.put_nowait(file_event)
+        self.logger.log_file_event("file_detected", str(file_event.file_path),
+                                   file_event.category, file_size=file_event.file_size)
+        if self.metrics:
+            self.metrics.record_file_detected(file_event.category)
+
+    async def get_file_events(self) -> AsyncGenerator[FileEvent, None]:
+        while self.is_running:
+            file_event = await self.file_event_queue.get()
+            if file_event is None or not self.is_running:
+                return
+            yield file_event
+
+    def finish_file_event(self, file_event: FileEvent):
+        self._pending.discard((file_event.file_path, file_event.file_version))
+
+    def refresh_file_event(self, previous: FileEvent):
+        event = self._read_file_event(previous.file_path, previous.category)
+        if event is not None and event.file_version != previous.file_version:
+            self._queue_file_event(event)
+
+    def get_queue_size(self) -> int:
+        return self.file_event_queue.qsize()
+
+    async def scan_existing_files(self):
+        self.logger.info("scanning_existing_files")
+        for event in await asyncio.to_thread(self._scan_existing_files):
+            self._queue_file_event(event)
+
+    def _scan_existing_files(self) -> list[FileEvent]:
+        events = []
+        for category in self.config.get_categories():
+            folder = self.config.base_upload_folder / category
             try:
-                for file_path in category_path.iterdir():
-                    if file_path.is_file() and file_path.suffix.lower() in self.config.file_extensions:
-                        file_event = FileEvent(
-                            file_path=file_path,
-                            category=category,
-                            file_size=file_path.stat().st_size
-                        )
-                        await self._queue_file_event(file_event)
-                        
-            except Exception as e:
-                await self.handle_error(e, {"context": "scan_existing_files", "category": category}) 
+                with os.scandir(folder) as entries:
+                    for entry in entries:
+                        event = self._read_file_event(Path(entry.path), category)
+                        if event is not None:
+                            events.append(event)
+            except FileNotFoundError:
+                continue
+            except OSError as error:
+                self.logger.warning("category_scan_failed", file_path=str(folder), error=str(error))
+        return events

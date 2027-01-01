@@ -1,9 +1,11 @@
 import uuid
-from datetime import datetime
+from datetime import datetime, timedelta
 from typing import Optional, Dict, Any, List
 from contextvars import ContextVar
 from pydantic import BaseModel, Field
-from app.monitoring.logger import set_trace_context, get_trace_context
+from app.monitoring.logger import current_trace_id, get_trace_context
+
+_current_span_id: ContextVar[Optional[str]] = ContextVar("span_id", default=None)
 
 
 class TraceSpan(BaseModel):
@@ -25,10 +27,13 @@ class TraceSpan(BaseModel):
 class DistributedTracer:
     """Distributed tracing system for tracking requests across agents"""
     
-    def __init__(self):
+    def __init__(self, *, enabled: bool = True, max_completed_spans: int = 4096):
+        self.enabled = enabled
+        self.max_completed_spans = max(0, max_completed_spans)
         self.spans: Dict[str, TraceSpan] = {}
-        self.active_traces: Dict[str, List[str]] = {}  # trace_id -> list of span_ids
-    
+        self.active_traces: Dict[str, dict[str, None]] = {}
+        self._completed: dict[str, datetime] = {}
+
     async def start_span(self, agent_id: str, operation: str, 
                         parent_span_id: Optional[str] = None,
                         metadata: Optional[Dict[str, Any]] = None,
@@ -60,25 +65,17 @@ class DistributedTracer:
         # Store the span
         self.spans[span_id] = span
         
-        # Track active traces
-        if trace_id not in self.active_traces:
-            self.active_traces[trace_id] = []
-        self.active_traces[trace_id].append(span_id)
-        
-        # Set trace context for logging
-        set_trace_context(trace_id)
-        
+        self.active_traces.setdefault(trace_id, {})[span_id] = None
         return span_id
-    
+
     async def end_span(self, span_id: str, status: str = "completed", 
                       error: Optional[str] = None,
                       metadata: Optional[Dict[str, Any]] = None):
         """End a span and calculate duration"""
         
-        if span_id not in self.spans:
+        span = self.spans.get(span_id)
+        if span is None or span.end_time is not None:
             return
-        
-        span = self.spans[span_id]
         span.end_time = datetime.now()
         span.duration_ms = (span.end_time - span.start_time).total_seconds() * 1000
         span.status = status
@@ -86,6 +83,8 @@ class DistributedTracer:
         
         if metadata:
             span.metadata.update(metadata)
+        self._completed[span_id] = span.end_time
+        self.cleanup_completed_traces()
     
     async def add_span_metadata(self, span_id: str, metadata: Dict[str, Any]):
         """Add metadata to an existing span"""
@@ -114,34 +113,19 @@ class DistributedTracer:
         return list(self.active_traces.keys())
     
     def cleanup_completed_traces(self, max_age_hours: int = 24):
-        """Clean up old completed traces"""
-        cutoff_time = datetime.now().timestamp() - (max_age_hours * 3600)
-        
-        traces_to_remove = []
-        for trace_id, span_ids in self.active_traces.items():
-            # Check if all spans in trace are completed and old
-            all_completed = True
-            all_old = True
-            
-            for span_id in span_ids:
-                if span_id in self.spans:
-                    span = self.spans[span_id]
-                    if span.status == "started":
-                        all_completed = False
-                    if span.start_time.timestamp() > cutoff_time:
-                        all_old = False
-            
-            if all_completed and all_old:
-                traces_to_remove.append(trace_id)
-        
-        # Remove old traces
-        for trace_id in traces_to_remove:
-            span_ids = self.active_traces[trace_id]
-            for span_id in span_ids:
-                if span_id in self.spans:
-                    del self.spans[span_id]
-            del self.active_traces[trace_id]
-    
+        """Evict oldest completed spans by age or capacity, leaving open spans intact."""
+        cutoff = datetime.now() - timedelta(hours=max_age_hours)
+        while self._completed:
+            span_id = next(iter(self._completed))
+            if len(self._completed) <= self.max_completed_spans and self._completed[span_id] >= cutoff:
+                break
+            del self._completed[span_id]
+            span = self.spans.pop(span_id)
+            trace = self.active_traces[span.trace_id]
+            del trace[span_id]
+            if not trace:
+                del self.active_traces[span.trace_id]
+
     def get_trace_summary(self, trace_id: str) -> Optional[Dict[str, Any]]:
         """Get a summary of a trace"""
         spans = self.get_trace(trace_id)
@@ -195,25 +179,29 @@ class TracingContext:
         self.span_id: Optional[str] = None
     
     async def __aenter__(self):
+        if not self.tracer.enabled:
+            return None
         self.span_id = await self.tracer.start_span(
-            self.agent_id, 
+            self.agent_id,
             self.operation,
-            self.parent_span_id,
+            self.parent_span_id or _current_span_id.get(),
             self.metadata,
-            self.tags
+            self.tags,
         )
+        self._trace_token = current_trace_id.set(self.tracer.spans[self.span_id].trace_id)
+        self._span_token = _current_span_id.set(self.span_id)
         return self.span_id
-    
+
     async def __aexit__(self, exc_type, exc_val, exc_tb):
-        if self.span_id:
-            if exc_type:
-                await self.tracer.end_span(
-                    self.span_id, 
-                    "failed", 
-                    str(exc_val) if exc_val else "Unknown error"
-                )
-            else:
-                await self.tracer.end_span(self.span_id, "completed")
+        if self.span_id is None:
+            return
+        try:
+            status = "failed" if exc_type else "completed"
+            error = str(exc_val) if exc_type else None
+            await self.tracer.end_span(self.span_id, status, error)
+        finally:
+            _current_span_id.reset(self._span_token)
+            current_trace_id.reset(self._trace_token)
 
 
 # Global tracer instance
@@ -240,4 +228,4 @@ def trace_operation(agent_id: str, operation: str,
                    tags: Optional[Dict[str, str]] = None) -> TracingContext:
     """Create a tracing context for an operation"""
     tracer = get_tracer()
-    return TracingContext(tracer, agent_id, operation, parent_span_id, metadata, tags) 
+    return TracingContext(tracer, agent_id, operation, parent_span_id, metadata, tags)

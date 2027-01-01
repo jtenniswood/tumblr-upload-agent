@@ -11,6 +11,7 @@ import sys
 from .models.config import SystemConfig
 from .agents.orchestrator import UploadOrchestratorAgent
 from .monitoring.logger import configure_logging
+from .monitoring.tracing import DistributedTracer, set_tracer
 
 
 class TumblrUploadSystem:
@@ -28,6 +29,7 @@ class TumblrUploadSystem:
             
             # Configure logging
             configure_logging(config.monitoring.log_level, config.monitoring.human_readable_logs)
+            set_tracer(DistributedTracer(enabled=config.monitoring.enable_tracing))
             
             # Create orchestrator
             self.orchestrator = UploadOrchestratorAgent(
@@ -105,33 +107,27 @@ class TumblrUploadSystem:
             
         except Exception as e:
             print(f"❌ Failed to get status: {e}")
-    
-    async def run_forever(self):
-        """Run the system until interrupted"""
-        try:
-            while self.running:
-                await asyncio.sleep(1)
-        except KeyboardInterrupt:
-            pass
-        finally:
-            await self.stop()
 
 
 async def main():
     """Main entry point"""
     system = TumblrUploadSystem()
-    
-    # Setup signal handlers
+    stop_requested = asyncio.Event()
+    loop = asyncio.get_running_loop()
+
     def signal_handler(signum, frame):
         print(f"\n🔔 Received signal {signum}")
-        asyncio.create_task(system.stop())
+        loop.call_soon_threadsafe(stop_requested.set)
     
     signal.signal(signal.SIGINT, signal_handler)
     signal.signal(signal.SIGTERM, signal_handler)
     
     if not await system.start():
         return 1
-    await system.run_forever()
+    try:
+        await stop_requested.wait()
+    finally:
+        await system.stop()
     print("👋 Goodbye!")
     return 0
 
