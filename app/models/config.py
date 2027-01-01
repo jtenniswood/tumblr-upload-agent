@@ -163,7 +163,7 @@ class FileManagementConfig(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore")
     
     failed_upload_base: Path = Field(Path("./data/failed"), env="FAILED_UPLOAD_BASE")
-    cleanup_after_days: int = Field(30, env="CLEANUP_AFTER_DAYS")
+    cleanup_after_days: int = Field(0, env="CLEANUP_AFTER_DAYS")
 
 
 class RateLimitConfig(BaseSettings):

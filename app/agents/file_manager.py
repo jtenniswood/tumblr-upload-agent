@@ -1,8 +1,11 @@
 import asyncio
 import shutil
+import sqlite3
+import stat
+import time
+from contextlib import closing
 from pathlib import Path
-from typing import Dict, Any
-from datetime import datetime, timedelta
+from typing import ClassVar, Optional
 from pydantic import Field
 
 from app.agents.base import BaseAgent
@@ -15,6 +18,7 @@ class FileManagementAgent(BaseAgent):
     
     agent_type: str = "file_management"
     config: FileManagementConfig = Field(...)
+    FAILURE_DATABASE: ClassVar[str] = ".tumblr-upload-agent-failures.sqlite3"
     
     class Config:
         arbitrary_types_allowed = True
@@ -66,13 +70,13 @@ class FileManagementAgent(BaseAgent):
             
             try:
                 # Create category subdirectory in failed uploads
-                failed_category_dir = self.config.failed_upload_base / category
+                failed_category_dir = self.config.failed_upload_base.resolve() / category
                 failed_category_dir.mkdir(parents=True, exist_ok=True)
                 
                 # Generate unique filename if file already exists
                 destination = failed_category_dir / file_path.name
                 counter = 1
-                while destination.exists():
+                while destination.exists() or destination.is_symlink():
                     stem = file_path.stem
                     suffix = file_path.suffix
                     destination = failed_category_dir / f"{stem}_{counter}{suffix}"
@@ -80,6 +84,7 @@ class FileManagementAgent(BaseAgent):
                 
                 # Move the file
                 shutil.move(str(file_path), str(destination))
+                self._record_failed_file(destination, time.time())
                 
                 self.logger.info("file_moved_to_failed",
                                source=str(file_path),
@@ -134,63 +139,85 @@ class FileManagementAgent(BaseAgent):
         while self.is_running:
             try:
                 await asyncio.sleep(3600)  # Run every hour
-                await self._cleanup_old_files()
+                if self.is_running:
+                    await self._cleanup_old_files()
             except Exception as e:
                 self.logger.error("periodic_cleanup_error", error=str(e))
                 await asyncio.sleep(3600)  # Continue trying
     
+    def _record_failed_file(self, file_path: Path, failed_at: float) -> None:
+        """Record retention metadata after a successful move."""
+        try:
+            directory = self.config.failed_upload_base.resolve()
+            if not file_path.is_relative_to(directory) or file_path.resolve() != file_path:
+                return
+            identity = self._file_identity(file_path)
+            if identity is None:
+                return
+
+            database = directory / self.FAILURE_DATABASE
+            if database.is_symlink():
+                raise OSError("Failure database path is a symlink")
+            with closing(sqlite3.connect(database)) as db, db:
+                db.execute("""
+                    CREATE TABLE IF NOT EXISTS failures (
+                        path TEXT PRIMARY KEY, failed_at REAL NOT NULL, identity TEXT NOT NULL
+                    )
+                """)
+                db.execute(
+                    "INSERT OR REPLACE INTO failures VALUES (?, ?, ?)",
+                    (str(file_path.relative_to(directory)), failed_at, identity),
+                )
+        except (OSError, RuntimeError, sqlite3.Error) as e:
+            # The original has already moved. Missing metadata keeps it out of cleanup.
+            self.logger.warning("failed_file_retention_record_error", file_path=str(file_path), error=str(e))
+
+    @staticmethod
+    def _file_identity(file_path: Path) -> Optional[str]:
+        info = file_path.lstat()
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        return f"{info.st_dev}:{info.st_ino}:{info.st_ctime_ns}"
+
     async def _cleanup_old_files(self):
-        """Clean up old files based on configuration"""
+        """Remove only expired, unchanged files recorded after a failed upload."""
         if self.config.cleanup_after_days <= 0:
             return
-        
-        cutoff_date = datetime.now() - timedelta(days=self.config.cleanup_after_days)
-        
-        # Clean up failed uploads
-        await self._cleanup_directory(self.config.failed_upload_base, cutoff_date)
-    
-    async def _cleanup_directory(self, directory: Path, cutoff_date: datetime):
-        """Clean up files older than cutoff date in a directory"""
+
+        directory = self.config.failed_upload_base.resolve()
+        database = directory / self.FAILURE_DATABASE
+        if database.is_symlink() or not database.is_file():
+            return
+
+        cutoff = time.time() - self.config.cleanup_after_days * 86400
         try:
-            cleaned_count = 0
-            
-            for file_path in directory.rglob("*"):
-                if file_path.is_file():
-                    # Check file modification time
-                    file_mtime = datetime.fromtimestamp(file_path.stat().st_mtime)
-                    
-                    if file_mtime < cutoff_date:
-                        try:
-                            file_path.unlink()
-                            cleaned_count += 1
-                            
-                            self.logger.debug("old_file_cleaned",
-                                            file_path=str(file_path),
-                                            age_days=(datetime.now() - file_mtime).days)
-                        except Exception as e:
-                            self.logger.warning("cleanup_file_error",
-                                              file_path=str(file_path),
-                                              error=str(e))
-            
-            # Remove empty directories
-            for dir_path in directory.rglob("*"):
-                if dir_path.is_dir() and not any(dir_path.iterdir()):
+            with closing(sqlite3.connect(database)) as db, db:
+                expired = db.execute(
+                    "SELECT path, identity FROM failures WHERE failed_at <= ?", (cutoff,)
+                ).fetchall()
+                for relative_path, identity in expired:
+                    file_path = directory / relative_path
                     try:
-                        dir_path.rmdir()
-                    except Exception:
-                        pass  # Ignore errors removing directories
-            
-            if cleaned_count > 0:
-                self.logger.info("cleanup_completed",
-                               directory=str(directory),
-                               files_cleaned=cleaned_count,
-                               cutoff_days=self.config.cleanup_after_days)
-                               
-        except Exception as e:
-            self.logger.error("cleanup_directory_error",
-                            directory=str(directory),
-                            error=str(e))
-    
+                        if (
+                            file_path.is_relative_to(directory)
+                            and file_path.resolve() == file_path
+                            and self._file_identity(file_path) == identity
+                        ):
+                            file_path.unlink()
+                            self.logger.info("expired_failed_file_removed", file_path=str(file_path))
+                    except FileNotFoundError:
+                        pass
+                    except (OSError, RuntimeError) as e:
+                        self.logger.warning("cleanup_file_error", file_path=str(file_path), error=str(e))
+                        continue
+
+                    db.execute(
+                        "DELETE FROM failures WHERE path = ? AND identity = ?",
+                        (relative_path, identity),
+                    )
+        except (OSError, sqlite3.Error) as e:
+            self.logger.error("cleanup_directory_error", directory=str(directory), error=str(e))
+
     async def get_storage_stats(self) -> dict:
         """Get storage statistics"""
         try:
@@ -214,6 +241,8 @@ class FileManagementAgent(BaseAgent):
             total_size = 0
             
             for file_path in directory.rglob("*"):
+                if file_path.parent == directory and file_path.name.startswith(self.FAILURE_DATABASE):
+                    continue
                 if file_path.is_file():
                     file_count += 1
                     total_size += file_path.stat().st_size
@@ -229,4 +258,4 @@ class FileManagementAgent(BaseAgent):
             self.logger.error("directory_stats_error",
                             directory=str(directory),
                             error=str(e))
-            return {"exists": False, "file_count": 0, "total_size": 0, "error": str(e)} 
+            return {"exists": False, "file_count": 0, "total_size": 0, "error": str(e)}

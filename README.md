@@ -82,3 +82,5 @@ With `ENABLE_IMAGE_ANALYSIS=true`, startup requires a successful Gemini validati
 
 If Tumblr's queue is full, images stay in the upload folder. The agent retries after one minute and increases the delay up to 15 minutes while the queue remains full. Look for `upload_deferred_queue_full` in the logs.
 
+Automatic cleanup of failed uploads is disabled by default. Set `CLEANUP_AFTER_DAYS` to a positive number to remove tracked failed uploads after that many days from the failed move. The agent keeps retention records in `.tumblr-upload-agent-failures.sqlite3` inside the failed folder and preserves untracked or modified files.
+
