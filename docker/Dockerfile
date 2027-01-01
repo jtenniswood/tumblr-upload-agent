@@ -32,11 +32,12 @@ ENV PATH="/opt/venv/bin:$PATH"
 COPY requirements.txt .
 
 # Install Python dependencies (this layer only rebuilds when requirements.txt changes)
+# Keep *.dist-info: some packages (e.g. httpx2, used by google-genai) read
+# their version from package metadata at import time and break without it.
 RUN pip install --upgrade pip setuptools wheel && \
     pip install -r requirements.txt && \
     find /opt/venv -type d -name __pycache__ -exec rm -rf {} + 2>/dev/null || true && \
-    find /opt/venv -type f -name "*.pyc" -delete && \
-    find /opt/venv -name "*.dist-info" -exec rm -rf {} + 2>/dev/null || true
+    find /opt/venv -type f -name "*.pyc" -delete
 
 # Clean up build dependencies
 RUN apk del .build-deps
@@ -63,6 +64,10 @@ RUN addgroup -g 1000 tumblr && adduser -D -u 1000 -G tumblr tumblr
 
 # Copy virtual environment from builder (only rebuilds if deps change)
 COPY --from=builder /opt/venv /opt/venv
+
+# Smoke-test the Gemini SDK in the production image: constructing the client
+# imports its HTTP backend, which a plain build would not catch.
+RUN python -c "from google import genai; genai.Client(api_key='build-smoke-test')"
 
 # Create application directory and data dirs (rarely changes)
 WORKDIR /app

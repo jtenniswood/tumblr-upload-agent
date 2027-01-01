@@ -40,9 +40,8 @@ class ImageAnalysisAgent(BaseAgent):
             
             self.logger.info("gemini_initialized", model=self.config.gemini_model)
             
-        except ImportError:
-            self.logger.error("gemini_import_error", 
-                            error="google-genai package not installed")
+        except ImportError as e:
+            self.logger.error("gemini_import_error", error=str(e))
         except Exception as e:
             self.logger.error("gemini_setup_error", error=str(e))
     
