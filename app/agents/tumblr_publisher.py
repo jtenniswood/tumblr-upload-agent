@@ -178,8 +178,9 @@ class TumblrPublishingAgent(BaseAgent):
                 upload_time = time.time() - start_time
                 
                 # Check if upload was successful
-                if response and 'response' in response and 'id' in response['response']:
-                    post_id = str(response['response']['id'])
+                post = response.get("response") if response else None
+                if isinstance(post, dict) and "id" in post:
+                    post_id = str(post["id"])
                     
                     # Record success metrics
                     if self.metrics:
@@ -203,17 +204,18 @@ class TumblrPublishingAgent(BaseAgent):
                     error_message = self._extract_error_message(response)
                     error_type = self._classify_error(response)
                     
-                    # Record failure metrics
-                    if self.metrics:
-                        self.metrics.record_upload_failure(request.category, error_type)
-                    
-                    self.logger.error("upload_failed",
-                                    file_path=str(request.file_path),
-                                    category=request.category,
-                                    error_message=error_message,
-                                    error_type=error_type,
-                                    response=response)
-                    
+                    if error_type != "queue_full":
+                        if self.metrics:
+                            self.metrics.record_upload_failure(request.category, error_type)
+                        self.logger.error(
+                            "upload_failed",
+                            file_path=str(request.file_path),
+                            category=request.category,
+                            error_message=error_message,
+                            error_type=error_type,
+                            response=response,
+                        )
+
                     return UploadResult(
                         success=False,
                         error_message=error_message,
@@ -295,6 +297,15 @@ class TumblrPublishingAgent(BaseAgent):
         if not response:
             return "no_response"
         
+        errors = response.get("errors")
+        if isinstance(errors, dict):
+            errors = [errors]
+        if isinstance(errors, list) and any(
+            isinstance(error, dict) and str(error.get("code")) == "8022"
+            for error in errors
+        ):
+            return "queue_full"
+
         if 'meta' in response and 'status' in response['meta']:
             status = response['meta']['status']
             if status == 401:

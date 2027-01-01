@@ -80,3 +80,5 @@ Use the [Tumblr OAuth Token Generator](https://github.com/jtenniswood/tumblr-oau
 
 With `ENABLE_IMAGE_ANALYSIS=true`, startup requires a successful Gemini validation. If Gemini fails during processing, the current image stays in the upload folder and the agent retries before publishing it or processing the next image. You can remove the current image from the upload folder to skip it. Look for `upload_held_image_analysis_failed` in the logs. Docker's health check verifies that the application process is running. The image analysis agent reports Gemini failures in its own health status.
 
+If Tumblr's queue is full, images stay in the upload folder. The agent retries after one minute and increases the delay up to 15 minutes while the queue remains full. Look for `upload_deferred_queue_full` in the logs.
+
