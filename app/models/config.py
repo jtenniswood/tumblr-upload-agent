@@ -85,7 +85,7 @@ class FileWatcherConfig(BaseSettings):
     
     base_upload_folder: Path = Field(Path("./data/upload"), env="BASE_UPLOAD_FOLDER")
     categories: Optional[Union[List[str], str]] = Field(None, env="CATEGORIES")
-    polling_interval: float = Field(1.0, env="POLLING_INTERVAL")
+    polling_interval: float = Field(1.0, gt=0, env="POLLING_INTERVAL")
     file_extensions: Union[List[str], str] = Field([".jpg", ".jpeg", ".png", ".gif", ".avif", ".webp", ".bmp", ".tiff", ".tif"], env="FILE_EXTENSIONS")
     auto_discover_categories: bool = Field(True, env="AUTO_DISCOVER_CATEGORIES")
 
@@ -170,10 +170,10 @@ class RateLimitConfig(BaseSettings):
     """Rate limiting configuration"""
     model_config = SettingsConfigDict(extra="ignore")
     
-    upload_delay: float = Field(5.0, env="UPLOAD_DELAY")
-    max_uploads_per_hour: int = Field(100, env="MAX_UPLOADS_PER_HOUR")
-    max_uploads_per_day: int = Field(1000, env="MAX_UPLOADS_PER_DAY")
-    burst_limit: int = Field(5, env="BURST_LIMIT")
+    upload_delay: float = Field(5.0, ge=0, env="UPLOAD_DELAY")
+    max_uploads_per_hour: int = Field(100, gt=0, env="MAX_UPLOADS_PER_HOUR")
+    max_uploads_per_day: int = Field(1000, gt=0, env="MAX_UPLOADS_PER_DAY")
+    burst_limit: int = Field(5, gt=0, env="BURST_LIMIT")
 
 
 class MonitoringConfig(BaseSettings):

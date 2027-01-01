@@ -1,9 +1,10 @@
 import asyncio
+import stat
 from contextlib import AsyncExitStack
 from tempfile import TemporaryDirectory
 from pathlib import Path
 from typing import Optional, Dict, Any
-from datetime import datetime
+from time import monotonic
 from pydantic import Field
 
 from app.agents.base import BaseAgent
@@ -266,8 +267,7 @@ class UploadOrchestratorAgent(BaseAgent):
         """Retry a rejected queue upload while the original is still pending."""
         retry_delay = 60
         while self.is_running and original_path.exists():
-            if not await self.rate_limiter.should_allow_upload():
-                await self.rate_limiter.wait_for_next_slot()
+            await self.rate_limiter.wait_for_next_slot()
 
             if not self.is_running or not original_path.exists():
                 return None
@@ -287,45 +287,37 @@ class UploadOrchestratorAgent(BaseAgent):
         return None
 
     async def _validate_file_ready(self, file_event: FileEvent) -> bool:
-        """Validate that file exists and is fully written"""
-        # Validate file still exists and is readable
-        if not file_event.file_path.exists():
-            self.logger.warning("file_disappeared",
-                              file_path=str(file_event.file_path))
-            return False
-        
-        # Wait a moment for file to be fully written
-        await asyncio.sleep(0.5)
-        
-        # Check file size hasn't changed (indicating it's still being written)
-        try:
-            current_size = file_event.file_path.stat().st_size
-            if current_size != file_event.file_size:
-                # File is still being written, wait and check again
-                self.logger.info("file_still_being_written",
-                               file_path=str(file_event.file_path),
-                               old_size=file_event.file_size,
-                               new_size=current_size)
-                await asyncio.sleep(2.0)
-                
-                # Check one more time
-                final_size = file_event.file_path.stat().st_size
-                if final_size != current_size:
-                    self.logger.warning("file_still_changing_skipping",
-                                      file_path=str(file_event.file_path))
-                    return False
-                
-                # Update the file event with the final size
-                file_event.file_size = final_size
-                
-        except OSError as e:
-            self.logger.warning("file_stat_error",
-                              file_path=str(file_event.file_path),
-                              error=str(e))
-            return False
-        
-        return True
-    
+        """Wait for a stable file version, including time spent in the backlog."""
+        version = file_event.file_version
+        observed_at = file_event.observed_at
+        deadline = monotonic() + 2.5
+        while self.is_running:
+            try:
+                info = file_event.file_path.stat()
+            except FileNotFoundError:
+                return False
+            except OSError as error:
+                self.logger.warning("file_stat_error", file_path=str(file_event.file_path), error=str(error))
+                return False
+            if not stat.S_ISREG(info.st_mode):
+                return False
+
+            now = monotonic()
+            current_version = FileEvent.version_of(info)
+            if current_version != version:
+                version, observed_at = current_version, now
+
+            remaining = 0.5 - (now - observed_at)
+            if remaining <= 0:
+                file_event.file_size = info.st_size
+                file_event.file_version = version
+                return info.st_size > 0
+
+            if now >= deadline:
+                return False
+            await asyncio.sleep(min(remaining, deadline - now))
+        return False
+
     async def _create_upload_request(self, file_event: FileEvent) -> UploadRequest:
         """Create an upload request from a file event"""
         # Build tags list
@@ -571,4 +563,4 @@ class UploadOrchestratorAgent(BaseAgent):
             self.logger.error("system_validation_error", error=str(e))
             validation_results["validation_error"] = str(e)
         
-        return validation_results 
+        return validation_results
