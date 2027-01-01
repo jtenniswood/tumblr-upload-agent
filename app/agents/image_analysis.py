@@ -15,7 +15,7 @@ class ImageAnalysisAgent(BaseAgent):
     
     agent_type: str = "image_analysis"
     config: ImageAnalysisConfig = Field(...)
-    gemini_model: Optional[Any] = None
+    gemini_client: Optional[Any] = None
     _api_key_invalid: bool = False
     
     class Config:
@@ -34,42 +34,47 @@ class ImageAnalysisAgent(BaseAgent):
             return
         
         try:
-            import google.generativeai as genai
+            from google import genai
             
-            genai.configure(api_key=self.config.gemini_api_key)
-            self.gemini_model = genai.GenerativeModel(self.config.gemini_model)
+            self.gemini_client = genai.Client(api_key=self.config.gemini_api_key)
             
             self.logger.info("gemini_initialized", model=self.config.gemini_model)
             
         except ImportError:
             self.logger.error("gemini_import_error", 
-                            error="google-generativeai package not installed")
+                            error="google-genai package not installed")
         except Exception as e:
             self.logger.error("gemini_setup_error", error=str(e))
     
     async def _start_work(self):
         """Start the image analysis agent"""
         # Test the API key if model is configured
-        if self.gemini_model and not self._api_key_invalid:
+        if self.gemini_client and not self._api_key_invalid:
             await self._test_api_key()
         
         self.logger.info("image_analysis_agent_started")
     
     async def _stop_work(self):
         """Stop the image analysis agent"""
+        if self.gemini_client:
+            try:
+                await self.gemini_client.aio.aclose()
+            except Exception as e:
+                self.logger.warning("gemini_client_close_error", error=str(e))
         self.logger.info("image_analysis_agent_stopped")
     
     async def _test_api_key(self) -> bool:
         """Test the Gemini API key validity"""
-        if not self.gemini_model:
-            self.logger.error("gemini_api_test_failed", error="Gemini model not initialized")
+        if not self.gemini_client:
+            self.logger.error("gemini_api_test_failed", error="Gemini client not initialized")
             return False
             
         try:
             # Try to generate a simple test response
-            response = self.gemini_model.generate_content(
-                "Test message - respond with 'OK'",
-                generation_config={"temperature": 0.1}
+            response = await self.gemini_client.aio.models.generate_content(
+                model=self.config.gemini_model,
+                contents="Test message - respond with 'OK'",
+                config={"temperature": 0.1}
             )
             
             if response.text:
@@ -134,7 +139,7 @@ class ImageAnalysisAgent(BaseAgent):
                 )
             
             # Check if analysis is enabled and model is available
-            if not self.config.enable_analysis or not self.gemini_model:
+            if not self.config.enable_analysis or not self.gemini_client:
                 return ImageAnalysis(
                     file_path=file_path,
                     description=None,
@@ -155,16 +160,15 @@ class ImageAnalysisAgent(BaseAgent):
                 # Import PIL for image handling
                 from PIL import Image
                 
-                # Open and validate image
-                image = Image.open(file_path)
-                
                 # Generate description using Gemini with configurable prompt
                 prompt = self.config.gemini_prompt
                 
-                response = self.gemini_model.generate_content(
-                    [prompt, image],
-                    generation_config={"temperature": 0.1}
-                )
+                with Image.open(file_path) as image:
+                    response = await self.gemini_client.aio.models.generate_content(
+                        model=self.config.gemini_model,
+                        contents=[prompt, image],
+                        config={"temperature": 0.1}
+                    )
                 
                 description = response.text.strip() if response.text else None
                 analysis_time = time.time() - start_time
@@ -257,7 +261,7 @@ class ImageAnalysisAgent(BaseAgent):
         """Check if image analysis is enabled and configured"""
         return (self.config.enable_analysis and 
                 bool(self.config.gemini_api_key) and 
-                self.gemini_model is not None and
+                self.gemini_client is not None and
                 not self._api_key_invalid)
     
     async def test_analysis(self) -> bool:
@@ -271,7 +275,7 @@ class ImageAnalysisAgent(BaseAgent):
         """Get the current API key status"""
         return {
             "has_api_key": bool(self.config.gemini_api_key),
-            "model_initialized": self.gemini_model is not None,
+            "client_initialized": self.gemini_client is not None,
             "api_key_invalid": self._api_key_invalid,
             "analysis_enabled": self.config.enable_analysis,
             "can_analyze": self.is_analysis_enabled()
