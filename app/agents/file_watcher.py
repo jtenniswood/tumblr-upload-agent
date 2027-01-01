@@ -112,11 +112,15 @@ class FileWatcherAgent(BaseAgent):
             file_event = await self.file_event_queue.get()
             if file_event is None or not self.is_running:
                 return
-            key = (file_event.file_path, file_event.file_version)
-            try:
-                yield file_event
-            finally:
-                self._pending.discard(key)
+            yield file_event
+
+    def finish_file_event(self, file_event: FileEvent):
+        self._pending.discard((file_event.file_path, file_event.file_version))
+
+    def refresh_file_event(self, previous: FileEvent):
+        event = self._read_file_event(previous.file_path, previous.category)
+        if event is not None and event.file_version != previous.file_version:
+            self._queue_file_event(event)
 
     def get_queue_size(self) -> int:
         return self.file_event_queue.qsize()

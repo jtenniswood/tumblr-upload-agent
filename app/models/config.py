@@ -191,7 +191,7 @@ class OrchestratorConfig(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore")
     
     agent_id: str = Field("orchestrator", env="AGENT_ID")
-    max_concurrent_uploads: int = Field(3, env="MAX_CONCURRENT_UPLOADS")
+    max_concurrent_uploads: int = Field(3, gt=0, env="MAX_CONCURRENT_UPLOADS")
     retry_attempts: int = Field(3, env="RETRY_ATTEMPTS")
     retry_delay: float = Field(10.0, env="RETRY_DELAY")
 

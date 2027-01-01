@@ -84,3 +84,5 @@ If Tumblr's queue is full, images stay in the upload folder. The agent retries a
 
 Automatic cleanup of failed uploads is disabled by default. Set `CLEANUP_AFTER_DAYS` to a positive number to remove tracked failed uploads after that many days from the failed move. The agent keeps retention records in `.tumblr-upload-agent-failures.sqlite3` inside the failed folder and preserves untracked or modified files.
 
+`MAX_CONCURRENT_UPLOADS` controls how many images the agent can prepare at once, including conversion and Gemini analysis. Tumblr posts are still sent one at a time in discovery order, subject to the configured rate limits.
+

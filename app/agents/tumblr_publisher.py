@@ -4,7 +4,6 @@ from pathlib import Path
 from typing import List, Optional, Dict, Any
 import requests
 from requests_oauthlib import OAuth1
-from datetime import datetime
 from pydantic import Field
 
 from app.agents.base import BaseAgent
@@ -25,6 +24,7 @@ class TumblrAPI:
             oauth_token,
             oauth_secret
         )
+        self.session = requests.Session()
     
     def create_photo_post(self, blog_name: str, file_path: Path, 
                          tags: List[str] = None, caption: str = "", 
@@ -43,7 +43,7 @@ class TumblrAPI:
         # Prepare the file
         with open(file_path, 'rb') as f:
             files = {'data': f}
-            response = requests.post(url, auth=self.auth, data=data, files=files)
+            response = self.session.post(url, auth=self.auth, data=data, files=files, timeout=(5, 30))
         
         return response.json()
     
@@ -51,10 +51,13 @@ class TumblrAPI:
         """Test API connection and credentials"""
         try:
             url = f"{self.api_base}/blog/{blog_name}/info"
-            response = requests.get(url, auth=self.auth, timeout=5.0)  # 5 second timeout
+            response = self.session.get(url, auth=self.auth, timeout=5.0)
             return response.status_code == 200
         except Exception:
             return False
+
+    def close(self):
+        self.session.close()
 
 
 class TumblrPublishingAgent(BaseAgent):
@@ -98,6 +101,8 @@ class TumblrPublishingAgent(BaseAgent):
     
     async def _stop_work(self):
         """Stop the Tumblr publishing agent"""
+        if self.tumblr_client:
+            self.tumblr_client.close()
         self.logger.info("tumblr_publisher_stopped")
     
     async def test_connection(self) -> bool:
@@ -323,4 +328,4 @@ class TumblrPublishingAgent(BaseAgent):
     
     async def validate_credentials(self) -> bool:
         """Validate Tumblr API credentials"""
-        return await self.test_connection() 
+        return await self.test_connection()
