@@ -54,7 +54,7 @@ class ImageAnalysisConfig(BaseSettings):
     model_config = SettingsConfigDict(extra="ignore")
     
     gemini_api_key: str = Field("", env="GEMINI_API_KEY")
-    gemini_model: str = Field("gemini-2.0-flash-lite", env="GEMINI_MODEL")
+    gemini_model: str = Field("gemini-3.5-flash-lite", env="GEMINI_MODEL")
     description_append_text: str = Field("", env="DESCRIPTION_APPEND_TEXT")
     gemini_prompt: str = Field(
         "Describe this image in 1-2 concise sentences. "
@@ -226,4 +226,4 @@ class SystemConfig:
         # Create other required directories
         self.file_management.failed_upload_base.mkdir(parents=True, exist_ok=True)
         
-        return categories 
+        return categories
