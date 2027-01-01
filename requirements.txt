@@ -1,6 +1,6 @@
 # Core Framework
 pydantic==2.14.4
-pydantic-settings==2.16.4
+pydantic-settings==2.17.0
 python-dotenv==1.2.5
 
 # HTTP and OAuth
