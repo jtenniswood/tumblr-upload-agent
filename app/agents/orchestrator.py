@@ -15,7 +15,7 @@ from app.agents.file_manager import FileManagementAgent
 from app.agents.rate_limiter import RateLimitingAgent
 
 from app.models.config import SystemConfig
-from app.models.events import FileEvent, UploadRequest, EventType
+from app.models.events import FileEvent, UploadRequest, UploadResult, EventType
 from app.monitoring.tracing import trace_operation
 
 
@@ -217,17 +217,6 @@ class UploadOrchestratorAgent(BaseAgent):
                                        original=str(original_file_path),
                                        converted=str(converted_file_path))
 
-                # Step 2: Check rate limits
-                if not await self.rate_limiter.should_allow_upload():
-                    self.logger.info("upload_rate_limited",
-                                   file_path=str(file_event.file_path))
-
-                    # Wait for next available slot
-                    wait_time = await self.rate_limiter.wait_for_next_slot()
-                    self.logger.info("rate_limit_wait_completed",
-                                   wait_time=wait_time)
-
-                # Step 3: Create upload request
                 upload_request = await self._create_upload_request(file_event)
 
                 if self.config.image_analysis.enable_analysis:
@@ -236,16 +225,10 @@ class UploadOrchestratorAgent(BaseAgent):
                         return
                     upload_request.caption = caption
 
-                if not self.is_running or not original_file_path.exists():
+                upload_result = await self._publish_when_queue_available(upload_request, original_file_path)
+                if upload_result is None:
                     return
 
-                # Step 5: Upload to Tumblr
-                upload_result = await self.tumblr_publisher.publish_post(upload_request)
-
-                # Step 6: Record upload in rate limiter
-                await self.rate_limiter.record_upload()
-
-                # Step 7: Handle result
                 if upload_result.success:
                     await self._handle_successful_upload(file_event, upload_result, original_file_path, converted_file_path)
                 else:
@@ -275,6 +258,32 @@ class UploadOrchestratorAgent(BaseAgent):
             )
             await asyncio.sleep(retry_delay)
             retry_delay = min(300, retry_delay * 2)
+        return None
+
+    async def _publish_when_queue_available(
+        self, request: UploadRequest, original_path: Path
+    ) -> Optional[UploadResult]:
+        """Retry a rejected queue upload while the original is still pending."""
+        retry_delay = 60
+        while self.is_running and original_path.exists():
+            if not await self.rate_limiter.should_allow_upload():
+                await self.rate_limiter.wait_for_next_slot()
+
+            if not self.is_running or not original_path.exists():
+                return None
+
+            result = await self.tumblr_publisher.publish_post(request)
+            if result.error_type != "queue_full":
+                await self.rate_limiter.record_upload()
+                return result
+
+            self.logger.warning(
+                "upload_deferred_queue_full",
+                file_path=str(original_path),
+                retry_in_seconds=retry_delay,
+            )
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(900, retry_delay * 2)
         return None
 
     async def _validate_file_ready(self, file_event: FileEvent) -> bool:
