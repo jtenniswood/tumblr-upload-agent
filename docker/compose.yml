@@ -33,6 +33,7 @@ services:
       - BURST_LIMIT=${BURST_LIMIT}
       # Monitoring
       - LOG_LEVEL=${LOG_LEVEL:-INFO}
+      - ENABLE_TRACING
       - HUMAN_READABLE_LOGS=${HUMAN_READABLE_LOGS:-true}
       - HEALTH_CHECK_INTERVAL=${HEALTH_CHECK_INTERVAL:-30.0}
       # Orchestrator

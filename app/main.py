@@ -11,6 +11,7 @@ import sys
 from .models.config import SystemConfig
 from .agents.orchestrator import UploadOrchestratorAgent
 from .monitoring.logger import configure_logging
+from .monitoring.tracing import DistributedTracer, set_tracer
 
 
 class TumblrUploadSystem:
@@ -28,6 +29,7 @@ class TumblrUploadSystem:
             
             # Configure logging
             configure_logging(config.monitoring.log_level, config.monitoring.human_readable_logs)
+            set_tracer(DistributedTracer(enabled=config.monitoring.enable_tracing))
             
             # Create orchestrator
             self.orchestrator = UploadOrchestratorAgent(
