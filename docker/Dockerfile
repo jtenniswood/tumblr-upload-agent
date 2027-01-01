@@ -133,9 +133,9 @@ EOF
 
 RUN chmod +x /entrypoint.sh
 
-# Health check using process monitoring instead of HTTP
+# Check that the application process is running. Gemini health is logged by the app.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
-    CMD ps aux | grep -v grep | grep -q "python.*main.py" || exit 1
+    CMD ps -p 1 -o args= | grep -q '^python -m app[.]main$'
 
 ENTRYPOINT ["/entrypoint.sh"]
-CMD ["python", "-m", "app.main"] 
+CMD ["python", "-m", "app.main"]

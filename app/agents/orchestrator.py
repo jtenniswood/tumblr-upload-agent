@@ -1,4 +1,6 @@
 import asyncio
+from contextlib import AsyncExitStack
+from tempfile import TemporaryDirectory
 from pathlib import Path
 from typing import Optional, Dict, Any
 from datetime import datetime
@@ -186,81 +188,95 @@ class UploadOrchestratorAgent(BaseAgent):
         """Process a complete upload workflow for a file"""
         async with trace_operation(self.agent_id, "upload_workflow",
                                  metadata={"file_path": str(file_event.file_path),
-                                          "category": file_event.category}) as span_id:
+                                          "category": file_event.category}) as span_id, AsyncExitStack() as conversion_files:
             
             self.logger.info("workflow_started",
                            file_path=str(file_event.file_path),
                            category=file_event.category)
             
+            original_event = file_event
             try:
                 original_file_path = file_event.file_path
                 converted_file_path = None
-                
+
                 # Step 0: Validate file exists and is fully written
                 if not await self._validate_file_ready(file_event):
                     self.logger.warning("file_not_ready_skipping",
                                       file_path=str(file_event.file_path))
                     return
-                
+
                 # Step 1: Convert image if needed
-                if self.image_converter and self.image_converter.is_conversion_enabled():
-                    converted_file_path = await self.image_converter.convert_if_needed(original_file_path)
-                    
+                if self.image_converter and self.image_converter.needs_conversion(original_file_path):
+                    output_dir = Path(conversion_files.enter_context(TemporaryDirectory()))
+                    converted_file_path = await self.image_converter.convert_if_needed(original_file_path, output_dir)
+
                     if converted_file_path:
                         # Use converted file for upload
-                        file_event.file_path = converted_file_path
+                        file_event = file_event.model_copy(update={"file_path": converted_file_path})
                         self.logger.info("image_converted",
                                        original=str(original_file_path),
                                        converted=str(converted_file_path))
-                
+
                 # Step 2: Check rate limits
                 if not await self.rate_limiter.should_allow_upload():
                     self.logger.info("upload_rate_limited",
                                    file_path=str(file_event.file_path))
-                    
+
                     # Wait for next available slot
                     wait_time = await self.rate_limiter.wait_for_next_slot()
                     self.logger.info("rate_limit_wait_completed",
                                    wait_time=wait_time)
-                
+
                 # Step 3: Create upload request
                 upload_request = await self._create_upload_request(file_event)
-                
-                # Step 4: Analyze image if enabled
-                if self.image_analyzer.is_analysis_enabled():
-                    analysis = await self.image_analyzer.analyze_image(file_event.file_path)
-                    
-                    if analysis.description:
-                        upload_request.caption = await self.image_analyzer.generate_caption(analysis)
-                        
-                        self.logger.info("image_analysis_completed",
-                                       file_path=str(file_event.file_path),
-                                       has_description=bool(analysis.description))
-                    else:
-                        self.logger.warning("image_analysis_failed",
-                                          file_path=str(file_event.file_path),
-                                          error=analysis.error)
-                
+
+                if self.config.image_analysis.enable_analysis:
+                    caption = await self._wait_for_description(file_event.file_path, original_file_path)
+                    if caption is None:
+                        return
+                    upload_request.caption = caption
+
+                if not self.is_running or not original_file_path.exists():
+                    return
+
                 # Step 5: Upload to Tumblr
                 upload_result = await self.tumblr_publisher.publish_post(upload_request)
-                
+
                 # Step 6: Record upload in rate limiter
                 await self.rate_limiter.record_upload()
-                
+
                 # Step 7: Handle result
                 if upload_result.success:
                     await self._handle_successful_upload(file_event, upload_result, original_file_path, converted_file_path)
                 else:
                     await self._handle_failed_upload(file_event, upload_result, original_file_path, converted_file_path)
-                
+
                 self.logger.info("workflow_completed",
                                file_path=str(file_event.file_path),
                                success=upload_result.success,
                                post_id=upload_result.post_id)
-                
+
             except Exception as e:
-                await self._handle_workflow_error(file_event, e)
-    
+                await self._handle_workflow_error(original_event, e)
+
+    async def _wait_for_description(self, analysis_path: Path, original_path: Path) -> Optional[str]:
+        """Hold the upload until Gemini returns a description or the file is removed."""
+        retry_delay = min(300, max(1, self.config.orchestrator.retry_delay))
+        while self.is_running and original_path.exists():
+            analysis = await self.image_analyzer.analyze_image(analysis_path)
+            if analysis.description and analysis.description.strip():
+                return await self.image_analyzer.generate_caption(analysis)
+
+            self.logger.warning(
+                "upload_held_image_analysis_failed",
+                file_path=str(original_path),
+                error=analysis.error or "Gemini returned an empty description",
+                retry_in_seconds=retry_delay,
+            )
+            await asyncio.sleep(retry_delay)
+            retry_delay = min(300, retry_delay * 2)
+        return None
+
     async def _validate_file_ready(self, file_event: FileEvent) -> bool:
         """Validate that file exists and is fully written"""
         # Validate file still exists and is readable
@@ -473,7 +489,7 @@ class UploadOrchestratorAgent(BaseAgent):
             
             # Test image analysis with timeout
             self.logger.info("validation_step_starting", step="image_analysis")
-            if self.image_analyzer:
+            if self.config.image_analysis.enable_analysis and self.image_analyzer:
                 try:
                     validation_results["image_analysis"] = await asyncio.wait_for(
                         self.image_analyzer.test_analysis(), 

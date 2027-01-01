@@ -35,13 +35,13 @@ class ImageConversionAgent(BaseAgent):
         """Stop the image conversion agent"""
         self.logger.info("image_conversion_agent_stopped")
     
-    async def convert_if_needed(self, file_path: Path) -> Optional[Path]:
+    async def convert_if_needed(self, file_path: Path, output_dir: Optional[Path] = None) -> Optional[Path]:
         """Convert file if format is not supported, return new path or None"""
         return await self.execute_task("convert_if_needed", 
                                      self._convert_if_needed_impl, 
-                                     file_path)
+                                     file_path, output_dir)
     
-    async def _convert_if_needed_impl(self, file_path: Path) -> Optional[Path]:
+    async def _convert_if_needed_impl(self, file_path: Path, output_dir: Optional[Path]) -> Optional[Path]:
         """Implementation of conditional conversion"""
         async with trace_operation(self.agent_id, "convert_if_needed",
                                  metadata={"file_path": str(file_path)}) as span_id:
@@ -62,7 +62,7 @@ class ImageConversionAgent(BaseAgent):
                                file_path=str(file_path),
                                from_format=file_ext,
                                to_format=".jpg")
-                return await self._convert_to_jpg(file_path)
+                return await self._convert_to_jpg(file_path, output_dir)
                 
             # Unsupported format entirely
             self.logger.warning("unsupported_format",
@@ -70,7 +70,7 @@ class ImageConversionAgent(BaseAgent):
                               format=file_ext)
             return None
     
-    async def _convert_to_jpg(self, file_path: Path) -> Path:
+    async def _convert_to_jpg(self, file_path: Path, output_dir: Optional[Path]) -> Path:
         """Convert image to JPG format"""
         async with trace_operation(self.agent_id, "convert_to_jpg",
                                  metadata={"file_path": str(file_path)}) as span_id:
@@ -78,13 +78,14 @@ class ImageConversionAgent(BaseAgent):
             start_time = time.time()
             
             # Generate output path
-            output_path = file_path.with_suffix('.jpg')
+            output_dir = output_dir or file_path.parent
+            output_path = output_dir / file_path.with_suffix('.jpg').name
             
             # Handle filename conflicts
             counter = 1
             while output_path.exists():
                 stem = file_path.stem
-                output_path = file_path.parent / f"{stem}_converted_{counter}.jpg"
+                output_path = output_dir / f"{stem}_converted_{counter}.jpg"
                 counter += 1
             
             try:

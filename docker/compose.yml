@@ -48,15 +48,6 @@ services:
         target: /app/data/failed
     networks:
       - tumblr-network
-    healthcheck:
-      test:
-        - CMD
-        - ps
-        - aux
-      interval: 30s
-      timeout: 10s
-      retries: 3
-      start_period: 40s
 networks:
   tumblr-network:
     driver: bridge
