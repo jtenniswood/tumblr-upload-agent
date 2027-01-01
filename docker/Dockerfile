@@ -123,7 +123,7 @@ else
     chown -R "\$PUID:\$PGID" /app/data/upload 2>/dev/null || echo "Warning: Could not change upload ownership"
     chmod -R 755 /app/data/upload 2>/dev/null || echo "Warning: Could not change upload permissions"
     # Leave staged files untouched. Retention records include their metadata change time.
-    find /app/data/failed -type d \( ! -user "\$PUID" -o ! -group "\$PGID" \) -exec chown "\$PUID:\$PGID" {} + \
+    find /app/data/failed -type d '(' ! -user "\$PUID" -o ! -group "\$PGID" ')' -exec chown "\$PUID:\$PGID" {} + \
         2>/dev/null || echo "Warning: Could not change failed-directory ownership"
     find /app/data/failed -type d ! -perm -700 -exec chmod u+rwx {} + \
         2>/dev/null || echo "Warning: Could not change failed-directory permissions"
@@ -136,7 +136,7 @@ else
 fi
 EOF
 
-RUN chmod +x /entrypoint.sh
+RUN chmod +x /entrypoint.sh && bash -n /entrypoint.sh
 
 # Check that the application process is running. Gemini health is logged by the app.
 HEALTHCHECK --interval=30s --timeout=10s --start-period=5s --retries=3 \
